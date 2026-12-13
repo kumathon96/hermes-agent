@@ -24,6 +24,7 @@ import { canonicalReasoning, canonicalUsage } from '../canonicalSessionCommands.
 import { runCanonicalSessionControl } from '../canonicalSessionControls.js'
 import type { SlashCommand, SlashRunCtx } from '../types.js'
 import { usageTotalsSections } from '../usagePanel.js'
+import { renderVoiceReply, runCanonicalVoice } from '../voiceCommand.js'
 
 import { densityCommand, detailsCommand, focusCommand } from './display.js'
 
@@ -410,45 +411,8 @@ export const sessionCommands: SlashCommand[] = [
           ? normalized
           : 'status'
 
-      // Read-aloud ran in the sidecar's own turn; a shared-gateway turn runs on the owner, which
-      // never speaks a TUI reply, so the toggle would say "on" and stay silent.
-      if (action === 'tts' && ctx.gateway.gw?.isCanonical) {
-        return ctx.transcript.sys(t('canonical.controls.notAvailable', 'voice tts'))
-      }
-
-      // T9: the shared owner holds a session's voice mode (its /voice handler, per session). The
-      // sidecar's voice.toggle flipped the owner's process-global HERMES_VOICE for every chat; run
-      // the owner's handler instead and mirror the mode it reports back.
       if (ctx.gateway.gw?.isCanonical && ctx.sid) {
-        const sid = ctx.sid
-        const command = normalized === 'on' || normalized === 'off' ? `voice ${normalized}` : 'voice status'
-
-        return void ctx.gateway.gw
-          .request<SlashExecResponse>('slash.exec', { command, session_id: sid })
-          .then(r => {
-            if (ctx.stale()) {
-              return
-            }
-
-            const text = r?.output?.trim()
-
-            if (text) {
-              ctx.transcript.sys(text)
-            }
-
-            return ctx.gateway.rpc<ConfigGetValueResponse>('config.get', { key: 'voice', session_id: sid })
-          })
-          .then(r => {
-            if (!r || ctx.stale()) {
-              return
-            }
-
-            // Local sessions refuse `/voice tts` (the owner never speaks a TUI reply), so speech
-            // output stays off; the mic mode follows the gateway's per-session state.
-            ctx.voice.setVoiceEnabled(r.value === 'voice_only' || r.value === 'all')
-            ctx.voice.setVoiceTts(false)
-          })
-          .catch(ctx.guardedErr)
+        return runCanonicalVoice(action, ctx, ctx.sid)
       }
 
       ctx.gateway.rpc<VoiceToggleResponse>('voice.toggle', { action }).then(
@@ -478,59 +442,13 @@ export const sessionCommands: SlashCommand[] = [
             ctx.voice.setVoiceRecordKey(parsed)
           }
 
-          const recordKeyLabel = formatVoiceRecordKey(parsed ?? parseVoiceRecordKey('ctrl+b'))
-
-          // Match CLI's _show_voice_status / _enable_voice_mode /
-          // _toggle_voice_tts output shape so users don't have to learn
-          // two vocabularies.
-          if (action === 'status') {
-            const mode = r.enabled ? t('slashCmd.session.voice.on') : t('slashCmd.session.voice.off')
-            const tts = r.tts ? t('slashCmd.session.voice.on') : t('slashCmd.session.voice.off')
-            ctx.transcript.sys(t('slashCmd.session.voice.statusTitle'))
-            ctx.transcript.sys(t('slashCmd.session.voice.statusMode', mode))
-            ctx.transcript.sys(t('slashCmd.session.voice.statusTts', tts))
-            ctx.transcript.sys(t('slashCmd.session.voice.statusRecordKey', recordKeyLabel))
-
-            // CLI's "Requirements:" block — surfaces STT/audio setup issues
-            // so the user sees "STT provider: MISSING ..." instead of
-            // silently failing on every record-key press.
-            if (r.details) {
-              ctx.transcript.sys('')
-              ctx.transcript.sys(t('slashCmd.session.voice.requirements'))
-
-              for (const line of r.details.split('\n')) {
-                if (line.trim()) {
-                  ctx.transcript.sys(`    ${line}`)
-                }
-              }
-            }
-
-            return
-          }
-
-          if (action === 'tts') {
-            ctx.transcript.sys(r.tts ? t('slashCmd.session.voice.ttsEnabled') : t('slashCmd.session.voice.ttsDisabled'))
-
-            return
-          }
-
-          // on/off — mirror cli.py:_enable_voice_mode's 3-line output
-          if (r.enabled) {
-            ctx.transcript.sys(r.tts ? t('slashCmd.session.voice.enabledWithTts') : t('slashCmd.session.voice.enabled'))
-            ctx.transcript.sys(t('slashCmd.session.voice.recordHint', recordKeyLabel))
-
-            // Spoken-stop hint — backend-sourced from voice.stop_phrases so a
-            // custom phrase renders correctly; absent/empty means the feature
-            // is disabled (stop_phrases: []) and no hint is shown.
-            if (r.stop_hint) {
-              ctx.transcript.sys(`  ${r.stop_hint}`)
-            }
-
-            ctx.transcript.sys(t('slashCmd.session.voice.ttsHint'))
-            ctx.transcript.sys(t('slashCmd.session.voice.offHint'))
-          } else {
-            ctx.transcript.sys(t('slashCmd.session.voice.disabled'))
-          }
+          renderVoiceReply(ctx.transcript.sys, action, {
+            details: r.details,
+            enabled: !!r.enabled,
+            recordKeyLabel: formatVoiceRecordKey(parsed ?? parseVoiceRecordKey('ctrl+b')),
+            stop_hint: r.stop_hint,
+            tts: !!r.tts
+          })
         })
       )
     }
@@ -910,131 +828,5 @@ export const sessionCommands: SlashCommand[] = [
         cta()
       })
     }
-  },
-
-  {
-    help: 'hand off this session to a messaging channel (stays attached here as co-viewer)',
-    name: 'handoff',
-    run: (arg, ctx) => {
-      const sid = ctx.sid
-      if (!sid) {
-        ctx.transcript.sys('No active session to hand off yet.')
-        return
-      }
-      const parts = arg.trim().split(/\s+/).filter(Boolean)
-      const summarize = parts.includes('--summarize')
-      const platform = parts.find(p => !p.startsWith('--'))?.toLowerCase() ?? ''
-      if (!platform) {
-        ctx.transcript.sys('Usage: /handoff <platform> [--summarize]  (e.g. /handoff telegram)')
-        return
-      }
-      ctx.ran?.()
-      ctx.transcript.sys(`Handing off session to ${platform}${summarize ? ' (with summary)' : ''}…`)
-      ctx.gateway
-        .rpc<{ home_name: string; platform: string; queued: boolean; session_key: string }>('handoff.request', {
-          platform,
-          session_id: sid,
-          summarize
-        })
-        .then(
-          ctx.guarded(res => {
-            if (!res?.queued) {
-              ctx.transcript.sys('Handoff could not be queued.')
-              return
-            }
-            const homeLabel = res.home_name ? ` (${res.home_name})` : ''
-            const startedAt = Date.now()
-            const poll = () => {
-              if (ctx.stale() || ctx.sid !== sid) {
-                return
-              }
-              ctx.gateway
-                .rpc<{ error: string; platform: string; state: string }>('handoff.state', {
-                  session_id: sid
-                })
-                .then(
-                  st => {
-                    if (ctx.stale() || ctx.sid !== sid) {
-                      return
-                    }
-                    const elapsed = Date.now() - startedAt
-                    if (!st) {
-                      if (elapsed >= 60_000) {
-                        ctx.transcript.sys('Handoff status check failed repeatedly; check the destination channel.')
-                        return
-                      }
-                      setTimeout(poll, 500)
-                      return
-                    }
-                    const state = st.state ?? ''
-                    if (state === 'completed') {
-                      ctx.transcript.sys(
-                        `Handed off to ${res.platform}${homeLabel}. You can keep steering here or from ${res.platform}.`
-                      )
-                      return
-                    }
-                    if (state === 'failed') {
-                      ctx.transcript.sys(`Handoff failed: ${st.error || 'unknown error'}`)
-                      return
-                    }
-                    if (state !== 'pending' && state !== 'running') {
-                      ctx.transcript.sys('Handoff ended without completing; check the destination channel.')
-                      return
-                    }
-                    if (state === 'pending' && elapsed >= 60_000) {
-                      ctx.gateway
-                        .rpc<{ failed: boolean; state: string }>('handoff.fail', {
-                          error: 'gateway did not claim handoff within 60s',
-                          session_id: sid
-                        })
-                        .then(
-                          failRes => {
-                            if (ctx.stale() || ctx.sid !== sid) {
-                              return
-                            }
-                            if (failRes?.state === 'completed') {
-                              ctx.transcript.sys(
-                                `Handed off to ${res.platform}${homeLabel}. You can keep steering here or from ${res.platform}.`
-                              )
-                              return
-                            }
-                            if (failRes?.state === 'running') {
-                              setTimeout(poll, 500)
-                              return
-                            }
-                            ctx.transcript.sys('Handoff timed out waiting for gateway to claim it.')
-                          },
-                          () => {
-                            if (!ctx.stale() && ctx.sid === sid) {
-                              ctx.transcript.sys('Handoff timed out waiting for gateway to claim it.')
-                            }
-                          }
-                        )
-                      return
-                    }
-                    if (elapsed >= 900_000) {
-                      ctx.transcript.sys('Handoff is taking longer than expected; check the destination channel.')
-                      return
-                    }
-                    setTimeout(poll, 500)
-                  },
-                  () => {
-                    if (ctx.stale() || ctx.sid !== sid) {
-                      return
-                    }
-                    if (Date.now() - startedAt >= 60_000) {
-                      ctx.transcript.sys('Handoff status check failed repeatedly; check the destination channel.')
-                      return
-                    }
-                    setTimeout(poll, 500)
-                  }
-                )
-            }
-            setTimeout(poll, 100)
-          }),
-          ctx.guardedErr
-        )
-    },
-    usage: '<platform> [--summarize]'
   }
 ]
